@@ -38,19 +38,54 @@ struct ContentView: View {
             Header()
             TopBar()
             if m.needsFullDisk { FullDiskBanner() }
-            TabView(selection: $m.aba) {
-                SummaryView().tabItem { Text("Resumo") }.tag(Aba.resumo)
-                FilesView().tabItem { Text("Arquivos (grandes, por tipo, antigos)") }.tag(Aba.arquivos)
-                FoldersView().tabItem { Text("Pastas maiores") }.tag(Aba.pastas)
-                DupsView().tabItem { Text("Duplicados") }.tag(Aba.duplicados)
-                JunkView().tabItem { Text("Lixo e temporários") }.tag(Aba.lixo)
-                CloudView().tabItem { Text("Nuvem (iCloud / Google)") }.tag(Aba.nuvem)
+            TabBar()
+            Divider()
+            Group {
+                switch m.aba {
+                case .resumo: SummaryView()
+                case .arquivos: FilesView()
+                case .pastas: FoldersView()
+                case .duplicados: DupsView()
+                case .lixo: JunkView()
+                case .nuvem: CloudView()
+                }
             }
-            .padding(.horizontal, 10)
-            .padding(.top, 8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .disabled(m.scanning)
             StatusBar()
         }
+    }
+}
+
+/// Barra de abas própria (a TabView padrão some em algumas versões do macOS).
+struct TabBar: View {
+    @EnvironmentObject var m: AppModel
+    static let abas: [(Aba, String, String)] = [
+        (.resumo, "Resumo", "chart.bar"),
+        (.arquivos, "Arquivos", "doc.on.doc"),
+        (.pastas, "Pastas maiores", "folder"),
+        (.duplicados, "Duplicados", "square.on.square"),
+        (.lixo, "Lixo e temporários", "trash"),
+        (.nuvem, "Nuvem", "icloud")
+    ]
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(TabBar.abas, id: \.0) { item in
+                let ativa = m.aba == item.0
+                Button { m.aba = item.0 } label: {
+                    Label(item.1, systemImage: item.2)
+                        .padding(.horizontal, 14).padding(.vertical, 7)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(ativa ? Color.accentColor : Color.secondary.opacity(0.1)))
+                        .foregroundStyle(ativa ? Color.white : Color.primary)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .disabled(m.scanning)
     }
 }
 
