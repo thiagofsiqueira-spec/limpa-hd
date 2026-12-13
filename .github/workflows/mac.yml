@@ -1,0 +1,42 @@
+name: Compilar app do Mac
+
+on:
+  push:
+    branches: [main]
+    paths: ["mac/**", ".github/workflows/mac.yml"]
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Versão do Swift
+        run: swift --version
+
+      - name: Compilar (Intel + Apple Silicon)
+        working-directory: mac
+        run: swift build -c release --arch arm64 --arch x86_64
+
+      - name: Montar o app
+        working-directory: mac
+        run: bash empacotar.sh
+
+      - name: Guardar o zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: LimpaHD-mac
+          path: mac/dist/LimpaHD-mac.zip
+
+      - name: Publicar para download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete mac-latest --yes --cleanup-tag || true
+          gh release create mac-latest mac/dist/LimpaHD-mac.zip \
+            --title "Limpa HD para Mac" \
+            --notes "Baixe o LimpaHD-mac.zip, abra (descompacta sozinho) e arraste o Limpa HD para Aplicativos. Na primeira vez: botão direito no app → Abrir. Se o macOS bloquear, vá em Ajustes do Sistema → Privacidade e Segurança → Abrir Mesmo Assim."
