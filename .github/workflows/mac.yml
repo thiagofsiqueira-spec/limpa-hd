@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: VersÃ£o do Swift
+      - name: Versão do Swift
         run: swift --version
 
       - name: Compilar (Intel + Apple Silicon)
@@ -25,6 +25,13 @@ jobs:
       - name: Montar o app
         working-directory: mac
         run: bash empacotar.sh
+
+      - name: Conferir o app
+        working-directory: mac
+        run: |
+          ls -la "dist/Limpa HD.app/Contents/MacOS" "dist/Limpa HD.app/Contents/Resources"
+          lipo -info "dist/Limpa HD.app/Contents/MacOS/LimpaHD"
+          codesign --verify --verbose "dist/Limpa HD.app"
 
       - name: Guardar o zip
         uses: actions/upload-artifact@v4
@@ -39,4 +46,4 @@ jobs:
           gh release delete mac-latest --yes --cleanup-tag || true
           gh release create mac-latest mac/dist/LimpaHD-mac.zip \
             --title "Limpa HD para Mac" \
-            --notes "Baixe o LimpaHD-mac.zip, abra (descompacta sozinho) e arraste o Limpa HD para Aplicativos. Na primeira vez: botÃ£o direito no app â†’ Abrir. Se o macOS bloquear, vÃ¡ em Ajustes do Sistema â†’ Privacidade e SeguranÃ§a â†’ Abrir Mesmo Assim."
+            --notes "Baixe o LimpaHD-mac.zip, abra (descompacta sozinho) e arraste o Limpa HD para Aplicativos. Na primeira vez: botão direito no app → Abrir. Se o macOS bloquear, vá em Ajustes do Sistema → Privacidade e Segurança → Abrir Mesmo Assim."
