@@ -374,6 +374,8 @@ struct FilesView: View {
                     Button("Liberar espaço no Mac (já está na nuvem)") { m.freeLocal(m.selectedFiles) }
                 } label: { Label("Mandar para a nuvem", systemImage: "icloud.and.arrow.up") }
                 .fixedSize()
+                Button { m.freeLocal(m.selectedFiles) } label: { Label("Deixar só na nuvem", systemImage: "icloud") }
+                    .help("Apaga a cópia do Mac de arquivos que já estão na nuvem (\"+ cópia no Mac\"). O arquivo continua na nuvem e no Finder.")
                 Button { m.trash(m.selectedFiles) } label: { Label("Mover para a Lixeira", systemImage: "trash") }.tint(.red).buttonStyle(.borderedProminent)
                 Button("Copiar caminho") { m.copyPaths(m.selectedFiles.map { $0.path }) }
                 Button("Selecionar tudo") { m.selection = Set(m.rows.map { $0.id }) }
@@ -628,6 +630,9 @@ struct CloudView: View {
             ActionBar {
                 Button { m.evictUploaded() } label: { Label("Liberar espaço no Mac", systemImage: "icloud.and.arrow.down.fill") }
                     .buttonStyle(.borderedProminent).disabled(m.busy)
+                Toggle("Liberar sozinho quando terminar de enviar", isOn: $m.autoLiberar)
+                    .toggleStyle(.checkbox)
+                    .help("Quando um arquivo que você mandou termina de subir, o app apaga a cópia do Mac automaticamente (ele continua na nuvem).")
                 Button { if sel.isEmpty { m.hint() } else { m.cloudBringBack(sel) } } label: { Label("Trazer de volta para o Mac", systemImage: "arrow.uturn.backward") }
                 Button { if sel.isEmpty { m.hint() } else { m.cloudTrash(sel); sel = [] } } label: { Label("Apagar", systemImage: "trash") }
                     .tint(.red).buttonStyle(.borderedProminent)

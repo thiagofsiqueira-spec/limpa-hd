@@ -137,7 +137,7 @@ final class AppModel: ObservableObject {
     private func tick() {
         // aba iCloud aberta: atualiza o andamento do envio a cada ~5 s
         cloudTicks += 1
-        if aba == .nuvem && cloudTicks % 20 == 0 && !cloudRefreshing { refreshCloud() }
+        if (aba == .nuvem || (autoLiberar && !cloudPaths.isEmpty)) && cloudTicks % 20 == 0 && !cloudRefreshing { refreshCloud() }
         guard let p = progress else { return }
         let s = p.snapshot()
         if scanning {
@@ -795,6 +795,51 @@ final class AppModel: ObservableObject {
         return item
     }
 
+    /// Liga/desliga: apagar a cópia do Mac sozinho quando o envio termina.
+    @Published var autoLiberar: Bool = UserDefaults.standard.object(forKey: "autoLiberar") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(autoLiberar, forKey: "autoLiberar"); if autoLiberar { refreshCloud() } }
+    }
+    private var autoEvicting = false
+
+    /// Tira a cópia local de todos os arquivos já enviados dentro destes itens. Devolve os arquivos liberados.
+    nonisolated static func evictUploadedFiles(_ paths: [String]) -> [String] {
+        let fm = FileManager.default
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .ubiquitousItemIsUploadedKey, .ubiquitousItemDownloadingStatusKey]
+        var freed = [String]()
+        func one(_ u: URL) {
+            guard let v = try? u.resourceValues(forKeys: keys), v.isDirectory != true,
+                  v.ubiquitousItemIsUploaded == true,
+                  v.ubiquitousItemDownloadingStatus != URLUbiquitousItemDownloadingStatus.notDownloaded else { return }
+            if evictOne(u) { freed.append(u.path) }
+        }
+        for path in paths {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: path, isDirectory: &isDir) else { continue }
+            if isDir.boolValue {
+                if let en = fm.enumerator(at: URL(fileURLWithPath: path), includingPropertiesForKeys: Array(keys), options: [], errorHandler: { _, _ in true }) {
+                    while let o = en.nextObject() { if let u = o as? URL { one(u) } }
+                }
+            } else { one(URL(fileURLWithPath: path)) }
+        }
+        return freed
+    }
+
+    private func autoEvict() {
+        guard autoLiberar, !autoEvicting else { return }
+        let paths = cloudItems.filter { !$0.missing && $0.uploaded > $0.evicted }.map { $0.path }
+        guard !paths.isEmpty else { return }
+        autoEvicting = true
+        Task.detached(priority: .utility) {
+            let freed = AppModel.evictUploadedFiles(paths)
+            await MainActor.run {
+                self.autoEvicting = false
+                guard !freed.isEmpty else { return }
+                self.status = "☁️ \(Fmt.n(freed.count)) arquivo(s) terminaram de subir e agora estão só na nuvem (espaço liberado no Mac)."
+                self.markEvicted(Set(freed))
+            }
+        }
+    }
+
     func refreshCloud() {
         guard !cloudRefreshing else { return }
         cloudRefreshing = true
@@ -804,6 +849,7 @@ final class AppModel: ObservableObject {
             await MainActor.run {
                 self.cloudItems = items
                 self.cloudRefreshing = false
+                self.autoEvict()
             }
         }
     }
