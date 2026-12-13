@@ -44,6 +44,7 @@ struct ContentView: View {
                 FoldersView().tabItem { Text("Pastas maiores") }.tag(Aba.pastas)
                 DupsView().tabItem { Text("Duplicados") }.tag(Aba.duplicados)
                 JunkView().tabItem { Text("Lixo e temporários") }.tag(Aba.lixo)
+                CloudView().tabItem { Text("Nuvem (iCloud / Google)") }.tag(Aba.nuvem)
             }
             .padding(.horizontal, 10)
             .padding(.top, 8)
@@ -285,6 +286,10 @@ struct FilesView: View {
                 Button("Ver só os arquivos desta pasta") { if let f = fs.first { m.fFolder = f.folder } }
                 Divider()
                 Button("Mover para…") { m.move(fs) }
+                Button("Mover para o iCloud Drive") { m.moveToICloud(fs) }
+                Button("Mover para o Google Drive") { m.moveToGoogleDrive(fs) }
+                Button("Enviar para o Google Fotos (fotos e vídeos)") { m.sendToGooglePhotos(fs) }
+                Divider()
                 Button("Mover para a Lixeira") { m.trash(fs) }
                 Divider()
                 Button("Copiar caminho") { m.copyPaths(fs.map { $0.path }) }
@@ -308,6 +313,12 @@ struct FilesView: View {
                 Button("Abrir") { m.open(m.selectedFiles.map { $0.path }) }
                 Button("Mostrar no Finder") { m.reveal(m.selectedFiles.map { $0.path }) }
                 Button("Mover para…") { m.move(m.selectedFiles) }
+                Menu {
+                    Button("iCloud Drive") { m.moveToICloud(m.selectedFiles) }
+                    Button("Google Drive") { m.moveToGoogleDrive(m.selectedFiles) }
+                    Button("Google Fotos (só fotos e vídeos)") { m.sendToGooglePhotos(m.selectedFiles) }
+                } label: { Label("Mandar para a nuvem", systemImage: "icloud.and.arrow.up") }
+                .fixedSize()
                 Button { m.trash(m.selectedFiles) } label: { Label("Mover para a Lixeira", systemImage: "trash") }.tint(.red).buttonStyle(.borderedProminent)
                 Button("Copiar caminho") { m.copyPaths(m.selectedFiles.map { $0.path }) }
                 Button("Selecionar tudo") { m.selection = Set(m.rows.map { $0.id }) }
@@ -350,6 +361,7 @@ struct FoldersView: View {
                     Button("Analisar só esta pasta") { m.selectTarget(p); m.scan(p) }
                     Divider()
                     Button("Mover para…") { m.moveFolder(p) }
+                    Button("Mover pasta para o iCloud Drive") { m.moveFolderToICloud(p) }
                     Button("Mover pasta para a Lixeira") { m.trashFolder(p) }
                     Button("Copiar caminho") { m.copyPaths([p]) }
                 }
@@ -364,6 +376,7 @@ struct FoldersView: View {
                 Button("Ver arquivos desta pasta") { if let p = sel { m.showFiles(folder: p) } else { m.hint() } }
                 Button("Analisar só esta pasta") { if let p = sel { m.selectTarget(p); m.scan(p) } else { m.hint() } }
                 Button("Mover para…") { if let p = sel { m.moveFolder(p) } else { m.hint() } }
+                Button { if let p = sel { m.moveFolderToICloud(p) } else { m.hint() } } label: { Label("Mover para o iCloud", systemImage: "icloud.and.arrow.up") }
                 Button { if let p = sel { m.trashFolder(p) } else { m.hint() } } label: { Label("Mover pasta para a Lixeira", systemImage: "trash") }
                     .tint(.red).buttonStyle(.borderedProminent)
                 Button("Copiar caminho") { if let p = sel { m.copyPaths([p]) } else { m.hint() } }
@@ -488,5 +501,81 @@ struct JunkView: View {
             }
         }
         .onAppear { m.loadJunkIfNeeded() }
+    }
+}
+
+// MARK: - Nuvem
+
+struct CloudView: View {
+    @EnvironmentObject var m: AppModel
+    @State private var sel = Set<String>()
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Guarde na nuvem o que você não quer apagar").font(.title3.weight(.semibold))
+                Text("Nas abas Arquivos ou Pastas, selecione e use \"Mandar para a nuvem\". Os itens aparecem aqui com o andamento do envio. Quando estiverem enviados, clique em \"Liberar espaço no Mac\": eles ficam só na nuvem, continuam visíveis no Finder e baixam de novo quando você abrir.")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 16) {
+                    Label(m.iCloudAvailable ? "iCloud Drive: ativo" : "iCloud Drive: desativado",
+                          systemImage: m.iCloudAvailable ? "checkmark.icloud" : "xmark.icloud")
+                        .foregroundStyle(m.iCloudAvailable ? Color.green : Color.orange)
+                    Label(m.googleDriveRoot != nil ? "Google Drive: instalado" : "Google Drive: não instalado",
+                          systemImage: m.googleDriveRoot != nil ? "checkmark.circle" : "minus.circle")
+                        .foregroundStyle(m.googleDriveRoot != nil ? Color.green : Color.secondary)
+                    Label("Google Fotos: envio pelo navegador (só fotos e vídeos)", systemImage: "photo.on.rectangle")
+                        .foregroundStyle(.secondary)
+                }
+                .font(.callout)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
+
+            if m.cloudItems.isEmpty {
+                VStack(spacing: 8) {
+                    Spacer()
+                    Image(systemName: "icloud.and.arrow.up").font(.system(size: 40)).foregroundStyle(.secondary)
+                    Text("Nada enviado ainda pelo Limpa HD.").foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity)
+            } else {
+                Table(m.cloudItems, selection: $sel) {
+                    TableColumn("Item") { c in
+                        HStack(spacing: 6) {
+                            Image(systemName: c.servico == "iCloud" ? "icloud" : "externaldrive.badge.icloud")
+                            Text(c.name).lineLimit(1)
+                        }
+                    }.width(min: 180, ideal: 280)
+                    TableColumn("Nuvem") { c in Text(c.servico) }.width(min: 70, ideal: 100)
+                    TableColumn("Tamanho") { c in Text(Fmt.size(c.logical)).monospacedDigit() }.width(min: 70, ideal: 90)
+                    TableColumn("Ocupa no Mac") { c in Text(Fmt.size(c.local)).monospacedDigit() }.width(min: 80, ideal: 100)
+                    TableColumn("Situação") { c in
+                        Text(c.situacao)
+                            .foregroundStyle(c.error || c.missing ? Color.red : (c.uploaded == c.files && c.files > 0 ? Color.green : Color.orange))
+                    }.width(min: 200, ideal: 330)
+                }
+                .contextMenu(forSelectionType: String.self) { ids in
+                    Button("Mostrar no Finder") { m.reveal(Array(ids)) }
+                    Button("Tirar da lista (não apaga nada)") { m.forgetCloud(ids); sel = [] }
+                } primaryAction: { ids in m.reveal(Array(ids)) }
+            }
+
+            Text("Ainda ocupando espaço no Mac (já enviado, pronto para liberar): \(Fmt.size(m.cloudLocalUploaded)).  A lista atualiza sozinha a cada poucos segundos.")
+                .font(.callout).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12).padding(.top, 6)
+
+            ActionBar {
+                Button { m.evictUploaded() } label: { Label("Liberar espaço no Mac", systemImage: "icloud.and.arrow.down.fill") }
+                    .buttonStyle(.borderedProminent).disabled(m.busy)
+                Button { m.refreshCloud() } label: { Label("Atualizar", systemImage: "arrow.clockwise") }
+                Button("Abrir pasta no iCloud Drive") { m.openICloudFolder() }
+                Button("Abrir Google Fotos") { if let u = URL(string: "https://photos.google.com/") { NSWorkspace.shared.open(u) } }
+                Button("Ajustes do iCloud") { m.openICloudSettings() }
+            }
+        }
+        .onAppear { m.refreshCloud() }
     }
 }

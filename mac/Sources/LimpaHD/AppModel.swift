@@ -2,7 +2,7 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 
-enum Aba: Hashable { case resumo, arquivos, pastas, duplicados, lixo }
+enum Aba: Hashable { case resumo, arquivos, pastas, duplicados, lixo, nuvem }
 
 @MainActor
 final class AppModel: ObservableObject {
@@ -131,6 +131,9 @@ final class AppModel: ObservableObject {
     }
 
     private func tick() {
+        // aba iCloud aberta: atualiza o andamento do envio a cada ~5 s
+        cloudTicks += 1
+        if aba == .nuvem && cloudTicks % 20 == 0 && !cloudRefreshing { refreshCloud() }
         guard let p = progress else { return }
         let s = p.snapshot()
         if scanning {
@@ -632,6 +635,286 @@ final class AppModel: ObservableObject {
                 self.refreshJunk()
             }
         }
+    }
+
+    // MARK: iCloud Drive
+
+    nonisolated static let iCloudRoot = Safety.home + "/Library/Mobile Documents/com~apple~CloudDocs"
+    nonisolated static let iCloudFolder = iCloudRoot + "/Limpa HD"
+    private static let cloudKey = "itensNoICloud"
+
+    @Published var cloudItems: [CloudItem] = []
+    private var cloudTicks = 0
+    private var cloudRefreshing = false
+
+    var iCloudAvailable: Bool { FileManager.default.fileExists(atPath: AppModel.iCloudRoot) }
+
+    private var cloudPaths: [String] {
+        get { UserDefaults.standard.stringArray(forKey: AppModel.cloudKey) ?? [] }
+        set { UserDefaults.standard.set(newValue, forKey: AppModel.cloudKey) }
+    }
+
+    private func checkICloud() -> Bool {
+        if iCloudAvailable { return true }
+        alert("iCloud Drive não encontrado",
+              "Ative o iCloud Drive em Ajustes do Sistema › [seu nome] › iCloud › iCloud Drive (\"Sincronizar este Mac\") e tente de novo.")
+        return false
+    }
+
+    private func cloudExplanation(_ what: String, _ size: Int64) -> String {
+        "\(what) (\(Fmt.size(size))) vão para a pasta \"Limpa HD\" no seu iCloud Drive.\n\n" +
+        "• Mover é instantâneo e não gasta espaço extra.\n" +
+        "• O envio para a nuvem acontece aos poucos (vídeos grandes podem levar horas). Acompanhe na aba iCloud.\n" +
+        "• Depois de enviado, use \"Liberar espaço no Mac\": o arquivo fica só na nuvem e continua aparecendo no Finder — é só abrir que ele baixa de novo.\n\n" +
+        "Confira se o seu plano do iCloud tem espaço livre suficiente."
+    }
+
+    func moveToICloud(_ list: [FileEntry]) {
+        guard !list.isEmpty else { return hint() }
+        guard checkICloud() else { return }
+        let ok = list.filter { !Safety.isBlocked($0.path) && !$0.path.hasPrefix(AppModel.iCloudRoot + "/") }
+        guard !ok.isEmpty else { return alert("Nada para mover", "Esses itens são do sistema ou já estão no iCloud Drive.") }
+        let total = ok.reduce(Int64(0)) { $0 + $1.size }
+        guard confirm("Mover \(Fmt.n(ok.count)) item(ns) para o iCloud Drive?", cloudExplanation("Os itens", total), button: "Mover para o iCloud") else { return }
+        runWork("Movendo para o iCloud Drive...") {
+            var done = Set<String>()
+            var fail = 0
+            var dests = [String]()
+            let fm = FileManager.default
+            for f in ok {
+                let folder = AppModel.iCloudFolder + "/" + f.cat.nome
+                do {
+                    try fm.createDirectory(atPath: folder, withIntermediateDirectories: true)
+                    let dest = AppModel.uniqueDest(folder, f.name)
+                    try fm.moveItem(atPath: f.path, toPath: dest)
+                    done.insert(f.path)
+                    dests.append(dest)
+                } catch { fail += 1 }
+            }
+            let saved = dests
+            Task { @MainActor in self.addCloudPaths(saved) }
+            return (done, fail)
+        } completion: { done, fail in
+            self.removeEntries(done)
+            self.status = "\(done.count) item(ns) movidos para o iCloud Drive. O envio continua em segundo plano." + (fail > 0 ? " \(fail) falharam." : "")
+            self.aba = .nuvem
+        }
+    }
+
+    func moveFolderToICloud(_ path: String) {
+        guard !Safety.isBlocked(path) else { return alert("Pasta protegida", "Por segurança, esta pasta não pode ser movida. Você pode mover o que tem dentro dela.") }
+        guard checkICloud() else { return }
+        if path.hasPrefix(AppModel.iCloudRoot) { return alert("Já está no iCloud", "Esta pasta já está no iCloud Drive.") }
+        let size = dirs[path]?.size ?? 0
+        guard confirm("Mover a pasta \"\((path as NSString).lastPathComponent)\" para o iCloud Drive?", cloudExplanation("A pasta e tudo dentro dela", size), button: "Mover para o iCloud") else { return }
+        runWork("Movendo pasta para o iCloud Drive...") {
+            let fm = FileManager.default
+            do {
+                try fm.createDirectory(atPath: AppModel.iCloudFolder, withIntermediateDirectories: true)
+                let dest = AppModel.uniqueDest(AppModel.iCloudFolder, (path as NSString).lastPathComponent)
+                try fm.moveItem(atPath: path, toPath: dest)
+                Task { @MainActor in self.addCloudPaths([dest]) }
+                return (Set([path]), 0)
+            } catch { return (Set<String>(), 1) }
+        } completion: { done, _ in
+            if done.isEmpty { self.alert("Erro ao mover", "Não foi possível mover a pasta (algum arquivo em uso ou sem permissão).") }
+            else { self.removeDirectory(path); self.status = "Pasta movida para o iCloud Drive. O envio continua em segundo plano."; self.aba = .nuvem }
+        }
+    }
+
+    private func addCloudPaths(_ paths: [String]) {
+        var p = cloudPaths
+        for x in paths where !p.contains(x) { p.append(x) }
+        cloudPaths = p
+        refreshCloud()
+    }
+
+    func forgetCloud(_ ids: Set<String>) {
+        cloudPaths = cloudPaths.filter { !ids.contains($0) }
+        cloudItems.removeAll { ids.contains($0.path) }
+    }
+
+    /// Lê o estado de envio de cada item (arquivo ou pasta) no iCloud.
+    nonisolated static func cloudStatus(_ path: String) -> CloudItem {
+        let fm = FileManager.default
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .ubiquitousItemIsUploadedKey, .ubiquitousItemIsUploadingKey,
+                                         .ubiquitousItemDownloadingStatusKey, .ubiquitousItemUploadingErrorKey,
+                                         .totalFileAllocatedSizeKey, .fileAllocatedSizeKey, .fileSizeKey]
+        var item = CloudItem(path: path)
+        guard fm.fileExists(atPath: path) else { item.missing = true; return item }
+        func account(_ u: URL) {
+            guard let v = try? u.resourceValues(forKeys: keys), v.isDirectory != true else { return }
+            item.files += 1
+            item.logical += Int64(v.fileSize ?? 0)
+            let local = Int64(v.totalFileAllocatedSize ?? v.fileAllocatedSize ?? 0)
+            let onlyCloud = v.ubiquitousItemDownloadingStatus == URLUbiquitousItemDownloadingStatus.notDownloaded
+            if !onlyCloud { item.local += local }
+            if v.ubiquitousItemIsUploaded == true || onlyCloud { item.uploaded += 1 }
+            if onlyCloud { item.evicted += 1 }
+            if v.ubiquitousItemUploadingError != nil { item.error = true }
+        }
+        let url = URL(fileURLWithPath: path)
+        var isDir: ObjCBool = false
+        _ = fm.fileExists(atPath: path, isDirectory: &isDir)
+        if isDir.boolValue {
+            if let en = fm.enumerator(at: url, includingPropertiesForKeys: Array(keys), options: [], errorHandler: { _, _ in true }) {
+                while let o = en.nextObject() { if let u = o as? URL { account(u) } }
+            }
+        } else {
+            account(url)
+        }
+        return item
+    }
+
+    func refreshCloud() {
+        guard !cloudRefreshing else { return }
+        cloudRefreshing = true
+        let paths = cloudPaths
+        Task.detached(priority: .utility) {
+            let items = paths.map { AppModel.cloudStatus($0) }
+            await MainActor.run {
+                self.cloudItems = items
+                self.cloudRefreshing = false
+            }
+        }
+    }
+
+    var cloudLocalUploaded: Int64 { cloudItems.filter { $0.files > 0 && $0.uploaded == $0.files }.reduce(0) { $0 + $1.local } }
+
+    /// Tira a cópia local dos arquivos que já estão na nuvem (continuam visíveis no Finder).
+    func evictUploaded() {
+        let paths = cloudItems.filter { $0.uploaded > $0.evicted }.map { $0.path }
+        guard !paths.isEmpty else {
+            return alert("Nada para liberar ainda", "Os itens ainda estão sendo enviados para o iCloud ou já estão só na nuvem. Espere o envio terminar e tente de novo.")
+        }
+        guard confirm("Liberar espaço no Mac?",
+                      "Os arquivos que JÁ foram enviados ficam só no iCloud. Eles continuam aparecendo no Finder (com um ícone de nuvem) e baixam de novo quando você abrir.\n\nArquivos ainda não enviados não são mexidos.",
+                      button: "Liberar espaço") else { return }
+        busy = true
+        status = "Liberando espaço no Mac..."
+        Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            let keys: Set<URLResourceKey> = [.isDirectoryKey, .ubiquitousItemIsUploadedKey, .ubiquitousItemDownloadingStatusKey]
+            var count = 0
+            var fail = 0
+            func evict(_ u: URL) {
+                guard let v = try? u.resourceValues(forKeys: keys), v.isDirectory != true,
+                      v.ubiquitousItemIsUploaded == true,
+                      v.ubiquitousItemDownloadingStatus != URLUbiquitousItemDownloadingStatus.notDownloaded else { return }
+                do { try fm.evictUbiquitousItem(at: u); count += 1 }
+                catch {
+                    // plano B: ferramenta do próprio macOS
+                    let p = Process()
+                    p.executableURL = URL(fileURLWithPath: "/usr/bin/brctl")
+                    p.arguments = ["evict", u.path]
+                    if (try? p.run()) != nil { p.waitUntilExit(); if p.terminationStatus == 0 { count += 1 } else { fail += 1 } } else { fail += 1 }
+                }
+            }
+            for path in paths {
+                let url = URL(fileURLWithPath: path)
+                var isDir: ObjCBool = false
+                _ = fm.fileExists(atPath: path, isDirectory: &isDir)
+                if isDir.boolValue {
+                    if let en = fm.enumerator(at: url, includingPropertiesForKeys: Array(keys), options: [], errorHandler: { _, _ in true }) {
+                        while let o = en.nextObject() { if let u = o as? URL { evict(u) } }
+                    }
+                } else { evict(url) }
+            }
+            let c = count, f = fail
+            await MainActor.run {
+                self.busy = false
+                self.status = "\(Fmt.n(c)) arquivo(s) agora estão só na nuvem." + (f > 0 ? " \(f) não puderam ser liberados ainda (tente mais tarde)." : "") +
+                    " O espaço livre pode levar alguns segundos para aparecer."
+                self.refreshCloud()
+                Task { @MainActor in try? await Task.sleep(nanoseconds: 5_000_000_000); self.updateDisk(self.root ?? "/"); self.loadTargets() }
+            }
+        }
+    }
+
+    func openICloudFolder() {
+        let p = FileManager.default.fileExists(atPath: AppModel.iCloudFolder) ? AppModel.iCloudFolder : AppModel.iCloudRoot
+        NSWorkspace.shared.open(URL(fileURLWithPath: p))
+    }
+
+    func openICloudSettings() {
+        if let u = URL(string: "x-apple.systempreferences:com.apple.systempreferences.AppleIDSettings") { NSWorkspace.shared.open(u) }
+    }
+
+    // MARK: Google Drive e Google Fotos
+
+    /// Pasta "Meu Drive" do app Google Drive para computador, se estiver instalado.
+    var googleDriveRoot: String? {
+        let base = Safety.home + "/Library/CloudStorage"
+        let fm = FileManager.default
+        guard let accounts = try? fm.contentsOfDirectory(atPath: base) else { return nil }
+        for a in accounts.sorted() where a.hasPrefix("GoogleDrive") {
+            let acc = base + "/" + a
+            for name in ["Meu Drive", "My Drive"] where fm.fileExists(atPath: acc + "/" + name) { return acc + "/" + name }
+        }
+        return nil
+    }
+
+    func moveToGoogleDrive(_ list: [FileEntry]) {
+        guard !list.isEmpty else { return hint() }
+        guard let drive = googleDriveRoot else {
+            if confirm("Google Drive para computador não encontrado",
+                       "Para mover arquivos para o Google Drive, instale o app gratuito \"Google Drive para computador\", entre com sua conta do Google e escolha a opção \"Transmitir arquivos\" (assim os arquivos ficam só na nuvem e não ocupam espaço no Mac).",
+                       button: "Abrir página de download") {
+                if let u = URL(string: "https://www.google.com/drive/download/") { NSWorkspace.shared.open(u) }
+            }
+            return
+        }
+        let ok = list.filter { !Safety.isBlocked($0.path) && !$0.path.contains("/Library/CloudStorage/") }
+        guard !ok.isEmpty else { return alert("Nada para mover", "Esses itens são do sistema ou já estão em uma nuvem.") }
+        let total = ok.reduce(Int64(0)) { $0 + $1.size }
+        guard confirm("Mover \(Fmt.n(ok.count)) item(ns) (\(Fmt.size(total))) para o Google Drive?",
+                      "Eles vão para a pasta \"Limpa HD\" no seu Google Drive. No modo \"Transmitir arquivos\" do Google Drive, depois do envio eles deixam de ocupar espaço no Mac sozinhos.\n\nConfira se a sua conta do Google tem espaço livre suficiente.",
+                      button: "Mover para o Google Drive") else { return }
+        runWork("Movendo para o Google Drive... (pode demorar: o Google Drive copia os arquivos)") {
+            var done = Set<String>()
+            var fail = 0
+            var dests = [String]()
+            let fm = FileManager.default
+            for f in ok {
+                let folder = drive + "/Limpa HD/" + f.cat.nome
+                do {
+                    try fm.createDirectory(atPath: folder, withIntermediateDirectories: true)
+                    let dest = AppModel.uniqueDest(folder, f.name)
+                    try fm.moveItem(atPath: f.path, toPath: dest)
+                    done.insert(f.path)
+                    dests.append(dest)
+                } catch { fail += 1 }
+            }
+            let saved = dests
+            Task { @MainActor in self.addCloudPaths(saved) }
+            return (done, fail)
+        } completion: { done, fail in
+            self.removeEntries(done)
+            self.status = "\(done.count) item(ns) movidos para o Google Drive." + (fail > 0 ? " \(fail) falharam." : "")
+            self.aba = .nuvem
+        }
+    }
+
+    /// Google Fotos só aceita fotos e vídeos e não deixa apps de Mac enviarem direto:
+    /// mostramos os arquivos no Finder e abrimos o Google Fotos para arrastar.
+    func sendToGooglePhotos(_ list: [FileEntry]) {
+        guard !list.isEmpty else { return hint() }
+        let ok = list.filter { $0.cat == .imagens || $0.cat == .videos }
+        let skipped = list.count - ok.count
+        guard !ok.isEmpty else {
+            return alert("Tipo não compatível", "O Google Fotos só aceita fotos e vídeos. Para outros arquivos, use \"Mover para o iCloud\" ou \"Mover para o Google Drive\".")
+        }
+        let total = ok.reduce(Int64(0)) { $0 + $1.size }
+        let txt = "Vou mostrar \(Fmt.n(ok.count)) foto(s)/vídeo(s) (\(Fmt.size(total))) selecionados no Finder e abrir o Google Fotos no navegador.\n\n" +
+            "1. Arraste os arquivos selecionados do Finder para a página do Google Fotos.\n" +
+            "2. Espere o envio terminar (aparece \"Concluído\" no Google Fotos).\n" +
+            "3. Volte aqui e mande os mesmos arquivos para a Lixeira.\n\n" +
+            (skipped > 0 ? "\(skipped) item(ns) que não são fotos/vídeos ficaram de fora.\n\n" : "") +
+            "Dica: escolha \"Qualidade original\" no Google Fotos para não perder qualidade."
+        guard confirm("Enviar para o Google Fotos", txt, button: "Continuar") else { return }
+        NSWorkspace.shared.activateFileViewerSelecting(ok.prefix(500).map { URL(fileURLWithPath: $0.path) })
+        if let u = URL(string: "https://photos.google.com/") { NSWorkspace.shared.open(u) }
+        status = "Arraste os arquivos selecionados no Finder para o Google Fotos. Depois do envio, mande-os para a Lixeira aqui."
     }
 
     // MARK: Diálogos

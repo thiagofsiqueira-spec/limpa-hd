@@ -121,6 +121,33 @@ struct JunkLoc: Identifiable {
     var marcado = false
 }
 
+/// Item que o app mandou para a nuvem (iCloud Drive ou Google Drive).
+struct CloudItem: Identifiable {
+    var id: String { path }
+    let path: String
+    var files = 0        // arquivos dentro (1 se for arquivo)
+    var uploaded = 0     // já enviados
+    var evicted = 0      // só na nuvem (sem cópia no Mac)
+    var local: Int64 = 0 // espaço que ainda ocupa no Mac
+    var logical: Int64 = 0
+    var error = false
+    var missing = false
+
+    init(path: String) { self.path = path }
+
+    var name: String { (path as NSString).lastPathComponent }
+    var servico: String { path.contains("/CloudStorage/GoogleDrive") ? "Google Drive" : "iCloud" }
+
+    var situacao: String {
+        if missing { return "Não encontrado (foi movido ou apagado)" }
+        if error { return "Erro no envio — veja o iCloud nos Ajustes" }
+        if files == 0 { return "Vazio" }
+        if evicted == files { return "Só na nuvem ✓ (não ocupa espaço no Mac)" }
+        if uploaded == files { return "Enviado ✓ — pode liberar o espaço no Mac" }
+        return "Enviando… \(uploaded) de \(files) arquivo(s)"
+    }
+}
+
 struct Target: Identifiable, Hashable {
     var id: String { path }
     let nome: String
