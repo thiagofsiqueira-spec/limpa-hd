@@ -22,6 +22,9 @@ final class AppModel: ObservableObject {
     @Published var catSizes = [Int64](repeating: 0, count: Cat.allCases.count)
     @Published var catCounts = [Int](repeating: 0, count: Cat.allCases.count)
     @Published var caption = ""
+    @Published var ondeLocal = [Int64](repeating: 0, count: Onde.allCases.count)
+    @Published var ondeLogical = [Int64](repeating: 0, count: Onde.allCases.count)
+    @Published var ondeCount = [Int](repeating: 0, count: Onde.allCases.count)
     @Published var diskTotal: Int64 = 0
     @Published var diskFree: Int64 = 0
     @Published var diskName = ""
@@ -36,6 +39,7 @@ final class AppModel: ObservableObject {
     @Published var fCat = -1 { didSet { if !holdFilter { applyFilter() } } }
     @Published var fSize = 0 { didSet { if !holdFilter { applyFilter() } } }
     @Published var fAge = 0 { didSet { if !holdFilter { applyFilter() } } }
+    @Published var fOnde = -1 { didSet { if !holdFilter { applyFilter() } } }
     @Published var fSearch = ""
     @Published var fFolder: String? { didSet { if !holdFilter { applyFilter() } } }
     @Published var sortOrder: [KeyPathComparator<FileEntry>] = [KeyPathComparator(\FileEntry.size, order: .reverse)] {
@@ -207,18 +211,27 @@ final class AppModel: ObservableObject {
     private func recountCats() {
         var s = [Int64](repeating: 0, count: Cat.allCases.count)
         var c = [Int](repeating: 0, count: Cat.allCases.count)
-        for f in files { s[f.cat.rawValue] += f.size; c[f.cat.rawValue] += 1 }
+        var ol = [Int64](repeating: 0, count: Onde.allCases.count)
+        var og = [Int64](repeating: 0, count: Onde.allCases.count)
+        var oc = [Int](repeating: 0, count: Onde.allCases.count)
+        for f in files {
+            s[f.cat.rawValue] += f.size; c[f.cat.rawValue] += 1
+            ol[f.onde.rawValue] += f.size; og[f.onde.rawValue] += f.logical; oc[f.onde.rawValue] += 1
+        }
         catSizes = s
         catCounts = c
+        ondeLocal = ol
+        ondeLogical = og
+        ondeCount = oc
         if let r = root { caption = "Em \(r): \(Fmt.size(s.reduce(0, +))) em \(Fmt.n(files.count)) itens" }
     }
 
     // MARK: Filtros da aba Arquivos
 
-    func showFiles(cat: Int = -1, size: Int = 0, age: Int = 0, folder: String? = nil) {
+    func showFiles(cat: Int = -1, size: Int = 0, age: Int = 0, folder: String? = nil, onde: Int = -1) {
         guard root != nil else { alert("Faça uma análise primeiro", "Escolha um disco ou pasta e clique em Analisar."); return }
         holdFilter = true
-        fCat = cat; fSize = size; fAge = age; fFolder = folder; fSearch = ""
+        fCat = cat; fSize = size; fAge = age; fFolder = folder; fSearch = ""; fOnde = onde
         sortOrder = [KeyPathComparator(\FileEntry.size, order: .reverse)]
         holdFilter = false
         applyFilter()
@@ -232,6 +245,7 @@ final class AppModel: ObservableObject {
         let q = fSearch.trimmingCharacters(in: .whitespaces)
         let pre = fFolder.map { $0.hasSuffix("/") ? $0 : $0 + "/" }
         let cat = fCat
+        let onde = fOnde
         let bySizeDesc = sortOrder.first.map { ($0.keyPath as AnyKeyPath) == (\FileEntry.size as AnyKeyPath) && $0.order == .reverse } ?? true
 
         var out = [FileEntry]()
@@ -239,6 +253,7 @@ final class AppModel: ObservableObject {
         var total: Int64 = 0
         for f in files {
             if cat >= 0 && f.cat.rawValue != cat { continue }
+            if onde >= 0 && f.onde.rawValue != onde { continue }
             if f.size < min { continue }
             if f.modified > before { continue }
             if let pre = pre, !f.path.hasPrefix(pre) { continue }
@@ -327,6 +342,9 @@ final class AppModel: ObservableObject {
         var txt = ok.prefix(8).map { "•  \($0.name)  (\(Fmt.size($0.size)))" }.joined(separator: "\n")
         if ok.count > 8 { txt += "\n•  ... e mais \(Fmt.n(ok.count - 8))" }
         txt += "\n\nVocê pode recuperar pela Lixeira se mudar de ideia. O espaço só é liberado quando você esvaziar a Lixeira."
+        if ok.contains(where: { $0.onde == .nuvemComCopia || $0.onde == .soNuvem }) {
+            txt += "\n\n☁️ Alguns itens estão na NUVEM: eles serão apagados também da nuvem (o iCloud guarda em \"Apagados Recentemente\" por 30 dias)."
+        }
         if ok.contains(where: { Safety.isSensitive($0.path) }) {
             txt += "\n\n⚠️ ATENÇÃO: alguns itens estão em pastas de apps (Library / Aplicativos). Apagar pode estragar apps instalados. Para remover um app, mande o app inteiro para a Lixeira."
         }
@@ -672,7 +690,7 @@ final class AppModel: ObservableObject {
     func moveToICloud(_ list: [FileEntry]) {
         guard !list.isEmpty else { return hint() }
         guard checkICloud() else { return }
-        let ok = list.filter { !Safety.isBlocked($0.path) && !$0.path.hasPrefix(AppModel.iCloudRoot + "/") }
+        let ok = list.filter { !Safety.isBlocked($0.path) && ($0.onde == .mac || $0.onde == .externo) }
         guard !ok.isEmpty else { return alert("Nada para mover", "Esses itens são do sistema ou já estão no iCloud Drive.") }
         let total = ok.reduce(Int64(0)) { $0 + $1.size }
         guard confirm("Mover \(Fmt.n(ok.count)) item(ns) para o iCloud Drive?", cloudExplanation("Os itens", total), button: "Mover para o iCloud") else { return }
@@ -680,6 +698,7 @@ final class AppModel: ObservableObject {
             var done = Set<String>()
             var fail = 0
             var dests = [String]()
+            var origins = [String: String]()
             let fm = FileManager.default
             for f in ok {
                 let folder = AppModel.iCloudFolder + "/" + f.cat.nome
@@ -689,10 +708,11 @@ final class AppModel: ObservableObject {
                     try fm.moveItem(atPath: f.path, toPath: dest)
                     done.insert(f.path)
                     dests.append(dest)
+                    origins[dest] = f.path
                 } catch { fail += 1 }
             }
-            let saved = dests
-            Task { @MainActor in self.addCloudPaths(saved) }
+            let saved = dests, orig = origins
+            Task { @MainActor in self.addCloudPaths(saved, origins: orig) }
             return (done, fail)
         } completion: { done, fail in
             self.removeEntries(done)
@@ -713,7 +733,7 @@ final class AppModel: ObservableObject {
                 try fm.createDirectory(atPath: AppModel.iCloudFolder, withIntermediateDirectories: true)
                 let dest = AppModel.uniqueDest(AppModel.iCloudFolder, (path as NSString).lastPathComponent)
                 try fm.moveItem(atPath: path, toPath: dest)
-                Task { @MainActor in self.addCloudPaths([dest]) }
+                Task { @MainActor in self.addCloudPaths([dest], origins: [dest: path]) }
                 return (Set([path]), 0)
             } catch { return (Set<String>(), 1) }
         } completion: { done, _ in
@@ -722,7 +742,16 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func addCloudPaths(_ paths: [String]) {
+    private static let originKey = "origemNuvem"
+    private var cloudOrigins: [String: String] {
+        get { (UserDefaults.standard.dictionary(forKey: AppModel.originKey) as? [String: String]) ?? [:] }
+        set { UserDefaults.standard.set(newValue, forKey: AppModel.originKey) }
+    }
+
+    private func addCloudPaths(_ paths: [String], origins: [String: String] = [:]) {
+        var o = cloudOrigins
+        for (k, v) in origins { o[k] = v }
+        cloudOrigins = o
         var p = cloudPaths
         for x in paths where !p.contains(x) { p.append(x) }
         cloudPaths = p
@@ -840,6 +869,131 @@ final class AppModel: ObservableObject {
         if let u = URL(string: "x-apple.systempreferences:com.apple.systempreferences.AppleIDSettings") { NSWorkspace.shared.open(u) }
     }
 
+    // MARK: Liberar espaço / apagar da nuvem / trazer de volta
+
+    /// Tira a cópia local de um arquivo que já está na nuvem.
+    nonisolated static func evictOne(_ u: URL) -> Bool {
+        do { try FileManager.default.evictUbiquitousItem(at: u); return true }
+        catch {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/brctl")
+            p.arguments = ["evict", u.path]
+            if (try? p.run()) != nil { p.waitUntilExit(); return p.terminationStatus == 0 }
+            return false
+        }
+    }
+
+    /// Para arquivos que já estão na nuvem com cópia no Mac: deixa só na nuvem.
+    func freeLocal(_ list: [FileEntry]) {
+        let ok = list.filter { $0.onde == .nuvemComCopia }
+        guard !ok.isEmpty else {
+            return alert("Nada para liberar", "Escolha arquivos que já estão na nuvem e têm cópia no Mac (coluna \"Onde está\" com \"+ cópia no Mac\"). Arquivos \"Só no Mac\" precisam ser mandados para a nuvem primeiro.")
+        }
+        let total = ok.reduce(Int64(0)) { $0 + $1.size }
+        guard confirm("Liberar \(Fmt.size(total)) no Mac?",
+                      "\(Fmt.n(ok.count)) arquivo(s) continuam salvos na nuvem e aparecendo no Finder. Só a cópia do Mac é removida — ela baixa de novo quando você abrir o arquivo.",
+                      button: "Liberar espaço") else { return }
+        runWork("Liberando espaço no Mac...") {
+            var done = Set<String>()
+            var fail = 0
+            for f in ok { if AppModel.evictOne(URL(fileURLWithPath: f.path)) { done.insert(f.path) } else { fail += 1 } }
+            return (done, fail)
+        } completion: { done, fail in
+            let freed = ok.filter { done.contains($0.path) }.reduce(Int64(0)) { $0 + $1.size }
+            self.markEvicted(done)
+            self.status = "\(Fmt.n(done.count)) arquivo(s) agora estão só na nuvem (\(Fmt.size(freed)) liberados)." +
+                (fail > 0 ? " \(fail) ainda não puderam (provavelmente ainda estão sendo enviados — tente mais tarde)." : "")
+        }
+    }
+
+    /// Atualiza a lista depois de liberar espaço: os arquivos continuam existindo, mas não ocupam mais o Mac.
+    func markEvicted(_ paths: Set<String>) {
+        guard !paths.isEmpty else { return }
+        for i in files.indices where paths.contains(files[i].path) {
+            let f = files[i]
+            subtract(from: f.folder, size: f.size, count: 0)
+            files[i] = FileEntry(id: f.id, path: f.path, name: f.name, size: 0, logical: f.logical,
+                                 modified: f.modified, cat: f.cat, onde: .soNuvem, nuvem: f.nuvem)
+        }
+        files.sort { $0.size > $1.size }
+        afterRemoval([])
+        refreshCloud()
+        Task { @MainActor in try? await Task.sleep(nanoseconds: 4_000_000_000); self.updateDisk(self.root ?? "/"); self.loadTargets() }
+    }
+
+    /// Apaga itens que foram mandados para a nuvem (vão para a Lixeira).
+    func cloudTrash(_ ids: Set<String>) {
+        let paths = Array(ids)
+        guard !paths.isEmpty else { return hint() }
+        guard confirm("Apagar \(paths.count) item(ns) da nuvem?",
+                      "Eles vão para a Lixeira do Mac e são apagados da nuvem.\n\nSe se arrepender: dá para recuperar pela Lixeira do Mac (até esvaziá-la) e, no iCloud, em iCloud.com › Drive › Apagados Recentemente por 30 dias.",
+                      button: "Apagar") else { return }
+        runWork("Apagando...") {
+            let fm = FileManager.default
+            var done = Set<String>()
+            var fail = 0
+            for p in paths {
+                if !fm.fileExists(atPath: p) { done.insert(p); continue }
+                do { try fm.trashItem(at: URL(fileURLWithPath: p), resultingItemURL: nil); done.insert(p) } catch { fail += 1 }
+            }
+            return (done, fail)
+        } completion: { done, fail in
+            self.forgetCloud(done)
+            for p in done where self.dirs[p] != nil { self.removeDirectory(p) }
+            self.removeEntries(done)
+            self.status = "\(done.count) item(ns) apagados da nuvem (estão na Lixeira)." + (fail > 0 ? " \(fail) não puderam ser apagados." : "")
+        }
+    }
+
+    /// Tira da nuvem e devolve para a pasta de onde o item saiu.
+    func cloudBringBack(_ ids: Set<String>) {
+        let items = cloudItems.filter { ids.contains($0.path) && !$0.missing }
+        guard !items.isEmpty else { return hint() }
+        updateDisk("/")
+        let need = items.reduce(Int64(0)) { $0 + max(0, $1.logical - $1.local) }
+        if need > diskFree {
+            return alert("Falta espaço no Mac",
+                         "Para trazer de volta é preciso baixar \(Fmt.size(need)), mas o Mac só tem \(Fmt.size(diskFree)) livres. Libere espaço antes ou traga menos itens.")
+        }
+        let origins = cloudOrigins
+        guard confirm("Trazer \(items.count) item(ns) de volta para o Mac?",
+                      "Eles saem da nuvem e voltam para a pasta de onde vieram (ou para Downloads, se ela não existir mais). Vai baixar \(Fmt.size(need)) e eles voltam a ocupar espaço no Mac.",
+                      button: "Trazer de volta") else { return }
+        runWork("Trazendo de volta da nuvem... (baixando, pode demorar)") {
+            let fm = FileManager.default
+            var done = Set<String>()
+            var fail = 0
+            for it in items {
+                let src = it.path
+                let name = (src as NSString).lastPathComponent
+                var target = AppModel.uniqueDest(Safety.home + "/Downloads", name)
+                if let o = origins[src] {
+                    let parent = (o as NSString).deletingLastPathComponent
+                    var isDir: ObjCBool = false
+                    if fm.fileExists(atPath: parent, isDirectory: &isDir), isDir.boolValue {
+                        target = fm.fileExists(atPath: o) ? AppModel.uniqueDest(parent, name) : o
+                    }
+                }
+                do {
+                    if it.servico == "iCloud" {
+                        try fm.setUbiquitous(false, itemAt: URL(fileURLWithPath: src), destinationURL: URL(fileURLWithPath: target))
+                    } else {
+                        try fm.moveItem(atPath: src, toPath: target)
+                    }
+                    done.insert(src)
+                } catch { fail += 1 }
+            }
+            return (done, fail)
+        } completion: { done, fail in
+            self.forgetCloud(done)
+            var o = self.cloudOrigins
+            for p in done { o.removeValue(forKey: p) }
+            self.cloudOrigins = o
+            self.status = "\(done.count) item(ns) voltaram para o Mac. Clique em Analisar para ver a lista atualizada." +
+                (fail > 0 ? " \(fail) não puderam voltar." : "")
+        }
+    }
+
     // MARK: Google Drive e Google Fotos
 
     /// Pasta "Meu Drive" do app Google Drive para computador, se estiver instalado.
@@ -864,7 +1018,7 @@ final class AppModel: ObservableObject {
             }
             return
         }
-        let ok = list.filter { !Safety.isBlocked($0.path) && !$0.path.contains("/Library/CloudStorage/") }
+        let ok = list.filter { !Safety.isBlocked($0.path) && ($0.onde == .mac || $0.onde == .externo) }
         guard !ok.isEmpty else { return alert("Nada para mover", "Esses itens são do sistema ou já estão em uma nuvem.") }
         let total = ok.reduce(Int64(0)) { $0 + $1.size }
         guard confirm("Mover \(Fmt.n(ok.count)) item(ns) (\(Fmt.size(total))) para o Google Drive?",
@@ -874,6 +1028,7 @@ final class AppModel: ObservableObject {
             var done = Set<String>()
             var fail = 0
             var dests = [String]()
+            var origins = [String: String]()
             let fm = FileManager.default
             for f in ok {
                 let folder = drive + "/Limpa HD/" + f.cat.nome
@@ -883,10 +1038,11 @@ final class AppModel: ObservableObject {
                     try fm.moveItem(atPath: f.path, toPath: dest)
                     done.insert(f.path)
                     dests.append(dest)
+                    origins[dest] = f.path
                 } catch { fail += 1 }
             }
-            let saved = dests
-            Task { @MainActor in self.addCloudPaths(saved) }
+            let saved = dests, orig = origins
+            Task { @MainActor in self.addCloudPaths(saved, origins: orig) }
             return (done, fail)
         } completion: { done, fail in
             self.removeEntries(done)

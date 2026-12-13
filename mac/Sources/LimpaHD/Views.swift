@@ -189,6 +189,7 @@ struct SummaryView: View {
                                 .onTapGesture { if !m.scanning { m.showFiles(cat: c.rawValue) } }
                         }
                         Text("Dica: clique em uma categoria para ver e limpar os arquivos dela.").font(.caption).foregroundStyle(.secondary)
+                        LocationSummary().padding(.top, 10)
                     }
                 }
                 .padding(24)
@@ -284,6 +285,10 @@ struct FilesView: View {
                 Picker("Idade:", selection: $m.fAge) {
                     ForEach(0..<AppModel.ageNames.count, id: \.self) { i in Text(AppModel.ageNames[i]).tag(i) }
                 }.frame(width: 240)
+                Picker("Onde:", selection: $m.fOnde) {
+                    Text("Qualquer lugar").tag(-1)
+                    ForEach(Onde.allCases) { o in Text(o.nome).tag(o.rawValue) }
+                }.frame(width: 250)
                 TextField("Buscar nome (Enter)", text: $m.fSearch)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 180)
@@ -304,11 +309,23 @@ struct FilesView: View {
                     }
                 }
                 .width(min: 180, ideal: 300)
-                TableColumn("Tamanho", value: \.size) { e in
+                TableColumn("Ocupa no Mac", value: \.size) { e in
                     Text(Fmt.size(e.size)).monospacedDigit().frame(maxWidth: .infinity, alignment: .trailing)
                 }
-                .width(min: 70, ideal: 90)
-                TableColumn("Tipo", value: \.catName).width(min: 100, ideal: 170)
+                .width(min: 80, ideal: 95)
+                TableColumn("Tamanho real", value: \.logical) { e in
+                    Text(Fmt.size(e.logical)).monospacedDigit().foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .trailing)
+                }
+                .width(min: 80, ideal: 95)
+                TableColumn("Onde está", value: \.ondeTexto) { e in
+                    HStack(spacing: 5) {
+                        Image(systemName: e.onde.icone).foregroundStyle(e.onde.cor)
+                        Text(e.ondeTexto).lineLimit(1)
+                    }
+                    .help(e.onde.dica)
+                }
+                .width(min: 120, ideal: 190)
+                TableColumn("Tipo", value: \.catName).width(min: 90, ideal: 140)
                 TableColumn("Modificado em", value: \.modified) { e in Text(Fmt.data.string(from: e.modified)) }
                     .width(min: 80, ideal: 100)
                 TableColumn("Pasta", value: \.folder) { e in Text(e.folder).lineLimit(1).truncationMode(.head) }
@@ -324,6 +341,7 @@ struct FilesView: View {
                 Button("Mover para o iCloud Drive") { m.moveToICloud(fs) }
                 Button("Mover para o Google Drive") { m.moveToGoogleDrive(fs) }
                 Button("Enviar para o Google Fotos (fotos e vídeos)") { m.sendToGooglePhotos(fs) }
+                Button("Liberar espaço no Mac (deixar só na nuvem)") { m.freeLocal(fs) }
                 Divider()
                 Button("Mover para a Lixeira") { m.trash(fs) }
                 Divider()
@@ -352,6 +370,8 @@ struct FilesView: View {
                     Button("iCloud Drive") { m.moveToICloud(m.selectedFiles) }
                     Button("Google Drive") { m.moveToGoogleDrive(m.selectedFiles) }
                     Button("Google Fotos (só fotos e vídeos)") { m.sendToGooglePhotos(m.selectedFiles) }
+                    Divider()
+                    Button("Liberar espaço no Mac (já está na nuvem)") { m.freeLocal(m.selectedFiles) }
                 } label: { Label("Mandar para a nuvem", systemImage: "icloud.and.arrow.up") }
                 .fixedSize()
                 Button { m.trash(m.selectedFiles) } label: { Label("Mover para a Lixeira", systemImage: "trash") }.tint(.red).buttonStyle(.borderedProminent)
@@ -593,6 +613,9 @@ struct CloudView: View {
                 }
                 .contextMenu(forSelectionType: String.self) { ids in
                     Button("Mostrar no Finder") { m.reveal(Array(ids)) }
+                    Button("Trazer de volta para o Mac") { m.cloudBringBack(ids) }
+                    Button("Apagar (Lixeira)") { m.cloudTrash(ids); sel = [] }
+                    Divider()
                     Button("Tirar da lista (não apaga nada)") { m.forgetCloud(ids); sel = [] }
                 } primaryAction: { ids in m.reveal(Array(ids)) }
             }
@@ -605,6 +628,9 @@ struct CloudView: View {
             ActionBar {
                 Button { m.evictUploaded() } label: { Label("Liberar espaço no Mac", systemImage: "icloud.and.arrow.down.fill") }
                     .buttonStyle(.borderedProminent).disabled(m.busy)
+                Button { if sel.isEmpty { m.hint() } else { m.cloudBringBack(sel) } } label: { Label("Trazer de volta para o Mac", systemImage: "arrow.uturn.backward") }
+                Button { if sel.isEmpty { m.hint() } else { m.cloudTrash(sel); sel = [] } } label: { Label("Apagar", systemImage: "trash") }
+                    .tint(.red).buttonStyle(.borderedProminent)
                 Button { m.refreshCloud() } label: { Label("Atualizar", systemImage: "arrow.clockwise") }
                 Button("Abrir pasta no iCloud Drive") { m.openICloudFolder() }
                 Button("Abrir Google Fotos") { if let u = URL(string: "https://photos.google.com/") { NSWorkspace.shared.open(u) } }
@@ -612,5 +638,41 @@ struct CloudView: View {
             }
         }
         .onAppear { m.refreshCloud() }
+    }
+}
+
+
+// MARK: - Onde estão os arquivos (resumo)
+
+struct LocationSummary: View {
+    @EnvironmentObject var m: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Onde estão os seus arquivos").font(.title3.weight(.semibold))
+            Text("Clique para ver a lista. Use isso para decidir: apagar, manter ou mandar para a nuvem.")
+                .font(.caption).foregroundStyle(.secondary)
+            ForEach(Onde.allCases) { o in
+                if m.ondeCount[o.rawValue] > 0 {
+                    HStack(spacing: 12) {
+                        Image(systemName: o.icone).foregroundStyle(o.cor).frame(width: 20)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(o.nome).fontWeight(.medium)
+                            Text(o.dica).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        VStack(alignment: .trailing, spacing: 1) {
+                            Text("Ocupa no Mac: \(Fmt.size(m.ondeLocal[o.rawValue]))").monospacedDigit()
+                            Text("\(Fmt.n(m.ondeCount[o.rawValue])) itens · \(Fmt.size(m.ondeLogical[o.rawValue])) no total")
+                                .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                        }
+                    }
+                    .padding(.vertical, 6).padding(.horizontal, 8)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(o.cor.opacity(0.07)))
+                    .contentShape(Rectangle())
+                    .onTapGesture { if !m.scanning { m.showFiles(onde: o.rawValue) } }
+                }
+            }
+        }
     }
 }

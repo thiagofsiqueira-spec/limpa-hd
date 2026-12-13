@@ -78,15 +78,63 @@ enum Cat: Int, CaseIterable, Identifiable {
 
 // MARK: - Dados
 
+/// Onde o arquivo está guardado.
+enum Onde: Int, CaseIterable, Identifiable {
+    case mac, nuvemComCopia, soNuvem, externo
+    var id: Int { rawValue }
+    var nome: String {
+        switch self {
+        case .mac: return "Só no Mac"
+        case .nuvemComCopia: return "Na nuvem + cópia no Mac"
+        case .soNuvem: return "Só na nuvem"
+        case .externo: return "HD externo"
+        }
+    }
+    var icone: String {
+        switch self {
+        case .mac: return "laptopcomputer"
+        case .nuvemComCopia: return "icloud.and.arrow.down"
+        case .soNuvem: return "icloud"
+        case .externo: return "externaldrive"
+        }
+    }
+    var cor: Color {
+        switch self {
+        case .mac: return .orange
+        case .nuvemComCopia: return .blue
+        case .soNuvem: return .green
+        case .externo: return .purple
+        }
+    }
+    var dica: String {
+        switch self {
+        case .mac: return "Só existe neste Mac: se apagar, perde. Se quiser guardar, mande para a nuvem."
+        case .nuvemComCopia: return "Já está salvo na nuvem e tem cópia ocupando espaço no Mac: dá para liberar o espaço sem perder nada."
+        case .soNuvem: return "Está só na nuvem: não ocupa espaço no Mac (baixa quando você abre)."
+        case .externo: return "Está em um HD externo: não ocupa espaço no Mac."
+        }
+    }
+}
+
 struct FileEntry: Identifiable {
     var id: Int
     let path: String
     let name: String
-    let size: Int64
+    let size: Int64      // espaço que ocupa no disco deste Mac
+    let logical: Int64   // tamanho real do arquivo
     let modified: Date
     let cat: Cat
+    let onde: Onde
+    let nuvem: String?   // "iCloud", "Google Drive"...
 
     var catName: String { cat.nome }
+    var ondeTexto: String {
+        switch onde {
+        case .mac, .externo: return onde.nome
+        case .nuvemComCopia: return "\(nuvem ?? "Nuvem") + cópia no Mac"
+        case .soNuvem: return "Só no \(nuvem ?? "nuvem")"
+        }
+    }
     var folder: String { (path as NSString).deletingLastPathComponent }
 }
 

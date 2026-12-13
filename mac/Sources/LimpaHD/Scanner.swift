@@ -56,6 +56,7 @@ struct ScanResult {
 enum Scanner {
     static let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .isPackageKey,
                                          .totalFileAllocatedSizeKey, .fileAllocatedSizeKey, .fileSizeKey,
+                                         .isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey,
                                          .contentModificationDateKey]
     static let keySet = Set(keys)
     static let dataVolume = "/System/Volumes/Data"
@@ -67,6 +68,31 @@ enum Scanner {
         "/System/Volumes/Data/.MobileBackups", "/System/Volumes/Data/dev",
         "/Volumes", "/System", "/dev", "/.Spotlight-V100", "/.fseventsd"
     ]
+
+    /// Descobre onde o arquivo está: só no Mac, na nuvem (com ou sem cópia no Mac) ou num HD externo.
+    static func locate(_ path: String, _ v: URLResourceValues, local: Int64, logical: Int64) -> (Onde, String?) {
+        if path.hasPrefix("/Volumes/") { return (.externo, nil) }
+        var provider: String?
+        if let r = path.range(of: "/Library/CloudStorage/") {
+            let acc = path[r.upperBound...].split(separator: "/").first.map(String.init) ?? ""
+            if acc.hasPrefix("GoogleDrive") { provider = "Google Drive" }
+            else if acc.hasPrefix("OneDrive") { provider = "OneDrive" }
+            else if acc.hasPrefix("Dropbox") { provider = "Dropbox" }
+            else { provider = acc.split(separator: "-").first.map(String.init) ?? "Nuvem" }
+        } else if v.isUbiquitousItem == true || path.contains("/Library/Mobile Documents/") {
+            provider = "iCloud"
+        }
+        guard let p = provider else { return (.mac, nil) }
+        let soNuvem = v.ubiquitousItemDownloadingStatus == URLUbiquitousItemDownloadingStatus.notDownloaded || (local == 0 && logical > 0)
+        return (soNuvem ? .soNuvem : .nuvemComCopia, p)
+    }
+
+    static func makeEntry(_ path: String, _ name: String, _ local: Int64, _ v: URLResourceValues, _ cat: Cat, package: Bool) -> FileEntry {
+        let logical = package ? local : Int64(v.fileSize ?? Int(local))
+        let (onde, nuvem) = locate(path, v, local: local, logical: logical)
+        return FileEntry(id: 0, path: path, name: name, size: local, logical: logical,
+                         modified: v.contentModificationDate ?? Date.distantPast, cat: cat, onde: onde, nuvem: nuvem)
+    }
 
     static func allocated(_ v: URLResourceValues) -> Int64 {
         Int64(v.totalFileAllocatedSize ?? v.fileAllocatedSize ?? v.fileSize ?? 0)
@@ -120,8 +146,7 @@ enum Scanner {
                     let s = packageSize(u, progress)
                     let name = u.lastPathComponent
                     let cat = Cat.of(name)
-                    allFiles.append(FileEntry(id: 0, path: disp(u.path), name: name, size: s,
-                                              modified: v.contentModificationDate ?? Date.distantPast, cat: cat))
+                    allFiles.append(makeEntry(disp(u.path), name, s, v, cat, package: true))
                     allDirs[rootDisp]!.size += s
                     allDirs[rootDisp]!.files += 1
                     progress.addFile(s, cat)
@@ -132,8 +157,7 @@ enum Scanner {
                 let s = allocated(v)
                 let name = u.lastPathComponent
                 let cat = Cat.of(name)
-                allFiles.append(FileEntry(id: 0, path: disp(u.path), name: name, size: s,
-                                          modified: v.contentModificationDate ?? Date.distantPast, cat: cat))
+                allFiles.append(makeEntry(disp(u.path), name, s, v, cat, package: false))
                 allDirs[rootDisp]!.size += s
                 allDirs[rootDisp]!.files += 1
                 progress.addFile(s, cat)
@@ -162,8 +186,7 @@ enum Scanner {
                         let s = packageSize(u, progress)
                         let cat = Cat.of(name)
                         let d = disp(path)
-                        files.append(FileEntry(id: 0, path: d, name: name, size: s,
-                                               modified: v.contentModificationDate ?? Date.distantPast, cat: cat))
+                        files.append(makeEntry(d, name, s, v, cat, package: true))
                         let parent = (d as NSString).deletingLastPathComponent
                         let st = dirs[parent] ?? DirStat()
                         st.size += s; st.files += 1
@@ -180,8 +203,7 @@ enum Scanner {
                 let s = allocated(v)
                 let cat = Cat.of(name)
                 let d = disp(path)
-                files.append(FileEntry(id: 0, path: d, name: name, size: s,
-                                       modified: v.contentModificationDate ?? Date.distantPast, cat: cat))
+                files.append(makeEntry(d, name, s, v, cat, package: false))
                 let parent = (d as NSString).deletingLastPathComponent
                 let st = dirs[parent] ?? DirStat()
                 st.size += s; st.files += 1
@@ -234,7 +256,7 @@ enum Scanner {
         let fm = FileManager.default
         var isDir: ObjCBool = false
         let candidates = files.filter { f in
-            f.size >= minSize && !Safety.isBlocked(f.path) &&
+            f.size >= minSize && f.onde != .soNuvem && !Safety.isBlocked(f.path) &&
             fm.fileExists(atPath: f.path, isDirectory: &isDir) && !isDir.boolValue
         }
         let bySize = Dictionary(grouping: candidates, by: { $0.size }).values.filter { $0.count > 1 }
