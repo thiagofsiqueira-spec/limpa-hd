@@ -1010,15 +1010,28 @@ namespace LimpaHD
         void LoadTargets()
         {
             cbTarget.Items.Clear();
-            foreach (var d in DriveInfo.GetDrives())
+            DriveInfo[] drives;
+            try { drives = DriveInfo.GetDrives(); } catch { drives = new DriveInfo[0]; }
+            foreach (var d in drives)
             {
-                try
+                // Um disco travado (pendrive com defeito, unidade desconectada) pode não responder nunca:
+                // consulta cada um numa thread separada e ignora o que não responder em 2 segundos.
+                Target found = null;
+                var drive = d;
+                var t = new System.Threading.Thread(() =>
                 {
-                    if (!d.IsReady || (d.DriveType != DriveType.Fixed && d.DriveType != DriveType.Removable)) continue;
-                    string label = string.IsNullOrEmpty(d.VolumeLabel) ? (d.DriveType == DriveType.Removable ? "Removível" : "Disco local") : d.VolumeLabel;
-                    cbTarget.Items.Add(new Target(string.Format("Disco {0}  ({1})  —  {2} livres de {3}", d.Name.TrimEnd('\\'), label, Util.Fmt(d.AvailableFreeSpace), Util.Fmt(d.TotalSize)), d.RootDirectory.FullName));
-                }
-                catch { }
+                    try
+                    {
+                        if (drive.DriveType != DriveType.Fixed && drive.DriveType != DriveType.Removable) return;
+                        if (!drive.IsReady) return;
+                        string label = string.IsNullOrEmpty(drive.VolumeLabel) ? (drive.DriveType == DriveType.Removable ? "Removível" : "Disco local") : drive.VolumeLabel;
+                        found = new Target(string.Format("Disco {0}  ({1})  —  {2} livres de {3}", drive.Name.TrimEnd('\\'), label, Util.Fmt(drive.AvailableFreeSpace), Util.Fmt(drive.TotalSize)), drive.RootDirectory.FullName);
+                    }
+                    catch { }
+                });
+                t.IsBackground = true;
+                t.Start();
+                if (t.Join(2000) && found != null) cbTarget.Items.Add(found);
             }
             string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             cbTarget.Items.Add(new Target("Minha pasta de usuário  (" + home + ")", home));
